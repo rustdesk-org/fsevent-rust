@@ -360,20 +360,45 @@ extern "C" fn callback(
         let sender = info as *mut Sender<Event>;
 
         for pos in 0..num_events {
-            let path = CStr::from_ptr(*event_paths.add(pos))
-                .to_str()
-                .expect("Invalid UTF8 string.");
+            // A panic here, in a callback C calls, aborts the process. Paths are the volume's
+            // bytes, and NFS or FUSE volumes can hold names that are not UTF-8.
+            let path = CStr::from_ptr(*event_paths.add(pos)).to_string_lossy();
             let flag = *event_flags.add(pos);
             let event_id = *event_ids.add(pos);
 
             let event = Event {
                 event_id: event_id,
-                flag: StreamFlags::from_bits(flag).unwrap_or_else(|| {
-                    panic!("Unable to decode StreamFlags: {} for {}", flag, path)
-                }),
-                path: path.to_string(),
+                flag: StreamFlags::from_bits_truncate(flag),
+                path: path.into_owned(),
             };
             let _s = (*sender).send(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn non_utf8_path_and_unknown_flag_are_delivered() {
+        let (tx, rx) = channel::<Event>();
+        let path = b"/Volumes/nfs/caf\xe9\0";
+        let paths = [path.as_ptr() as *const c_char];
+        let flags: [fs::FSEventStreamEventFlags; 1] = [0x8000_0000 | 0x0000_0100];
+        let ids: [fs::FSEventStreamEventId; 1] = [7];
+        callback(
+            ptr::null_mut(),
+            &tx as *const Sender<Event> as *mut c_void,
+            1,
+            paths.as_ptr() as *mut c_void,
+            flags.as_ptr(),
+            ids.as_ptr(),
+        );
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.path, "/Volumes/nfs/caf\u{fffd}");
+        assert_eq!(event.flag, StreamFlags::ITEM_CREATED);
+        assert_eq!(event.event_id, 7);
     }
 }
